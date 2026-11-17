@@ -54,10 +54,15 @@ class Worker:
             strong_need = sum(1 for s in self.by if self.res.get(s, {}).get("fast")
                               and (S.needs_strong(self.res[s], topics) or self.res[s].get("strong")))
             strong_done = sum(1 for s in self.by if self.res.get(s, {}).get("strong"))
-            placed = S.load_placed()
-            tree = Counter(str(PurePosixPath(p).parent) for s, p in placed.items() if s in self.by)
+            tree, samples = Counter(), {}
+            for s, p in sorted(S.load_placed().items(), key=lambda kv: kv[1]):  # имя начинается с даты
+                if s in self.by:
+                    folder = p.rpartition("/")[0]
+                    tree[folder] += 1
+                    samples.setdefault(folder, deque(maxlen=3)).append(s)  # три самых свежих — на обложку папки
             for t in topics + [S.CHECK]:  # пустые папки тоже показываем, чтобы структура была видна сразу
                 tree.setdefault(t, 0)
+            queue = len(S._cached_json(S.QUEUE, []))
             now = time.time()
             return {
                 "phase": self.phase, "msg": self.msg,
@@ -68,13 +73,14 @@ class Worker:
                 "speed": {k: self.speed(k) for k in ("fast", "strong")},
                 "current": [dict(v, sha=k, secs=round(now - v["since"])) for k, v in self.current.items()],
                 "recent": list(self.recent)[::-1],
-                "tree": sorted(tree.items()),
+                "tree": sorted(tree.items()), "samples": {k: list(v)[::-1] for k, v in samples.items()},
+                "learned": sum(1 for g in S.learned().values() if g[1] >= S.LEARN_SURE),
                 "models": self.models, "phone": self.phone, "setup": self.setup, "similar": self.sim_status, "windows": S.WIN,
                 "errors": list(self.errors)[::-1],
                 "root": str(S.ROOT), "topics": topics,
                 "settings": settings(),
-                "queue": len(S.load_json(S.QUEUE, [])), "hints": S.load_json(S.HINTS, []),
-                "undo": (S.load_json(UNDO, []) or [{}])[-1].get("label"),
+                "queue": queue, "hints": S._cached_json(S.HINTS, []),
+                "undo": (S._cached_json(UNDO, []) or [{}])[-1].get("label"),
             }
 
     def speed(self, stage):
@@ -84,7 +90,7 @@ class Worker:
         return sum(st["times"]) / len(st["times"]) / st["workers"]  # секунд на скриншот с учётом параллельности
 
     def eta(self, fast_done, strong_need, strong_done):
-        left_fast = len(self.by) - fast_done + len(S.load_json(S.QUEUE, []))
+        left_fast = len(self.by) - fast_done + len(S._cached_json(S.QUEUE, []))
         minutes = left_fast * (self.speed("fast") or 4.0)
         if settings()["strong"]:
             share = strong_need / fast_done if fast_done else 0.3  # какая доля уйдёт на перепроверку
@@ -217,7 +223,9 @@ class Worker:
             t0 = time.time()
             if force or t0 - self.last_groups > 60:
                 self.update_groups()
-            S.place(verbose=False)
+            with self.lock:
+                res = dict(self.res)
+            S.place(verbose=False, res=res)
             self.last_place = time.time()
             self.place_secs = self.last_place - t0
             placed = S.load_placed()
@@ -406,7 +414,7 @@ class Worker:
     def add_new_topics(self):
         """Темы, которые появились в новой версии, добавить к своим один раз (если удалишь — не вернутся)."""
         st = settings()
-        added = st.get("topics_added", [])
+        added = list(st.get("topics_added", []))
         for t in (S.SECRET,):
             if t not in added:
                 S.add_topic(t)
@@ -614,8 +622,11 @@ class Worker:
                 (S.DATA / h["crop"]).unlink(missing_ok=True)
         S.save_json(S.HINTS, [h for h in hints if h["id"] != hid])
 
+    def thread_alive(self):
+        return bool(self.thread and self.thread.is_alive())
+
     def start(self, source=None):
-        if self.thread and self.thread.is_alive():
+        if self.thread_alive():
             return False
         self.thread = threading.Thread(target=self.run, args=(source,), daemon=True)
         self.thread.start()
@@ -696,8 +707,20 @@ class Worker:
         self.place(force=True)
 
 
+# Сколько точек скриншота видит нейросеть. Замер на RTX 4050: 736×1472 ~5 с, 900×1800 ~5.7 с, 1080×2160 ~11.7 с
+DETAIL = {"fast": 736 * 1472, "normal": S.SHOT_PIXELS, "fine": 1080 * 2160}
+
+
 def settings():
-    return S.load_json(SETTINGS, {"strong": True})
+    return {"strong": True, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
+
+
+def apply_settings():
+    """Настройки из окна «Настройки» — в константы разбора."""
+    st = settings()
+    S.SHOT_PIXELS = DETAIL.get(st["detail"], DETAIL["normal"])
+    S.NUM_CTX = 6144 if S.SHOT_PIXELS > DETAIL["normal"] else 5120  # полный размер в обычное окно не влезает
+    S.LEARN_SURE = min(0.95, max(0.3, float(st["sure"])))
 
 
 W = None
@@ -904,7 +927,13 @@ class H(BaseHTTPRequestHandler):
             t = [x.strip() for x in body["topics"] if x.strip()]
             S.save_json(S.TOPICS, t)
         elif p == "/api/settings":
-            S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), strong=bool(body.get("strong"))))
+            new = {k: body[k] for k in ("strong", "detail", "sure") if k in body}
+            if new.get("detail", "normal") not in DETAIL or not 0.3 <= float(new.get("sure", 0.5)) <= 0.95:
+                return self.send({"ok": False, "error": "нет такой настройки"}, code=400)
+            S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), **new))
+            apply_settings()
+            if "sure" in new and not W.thread_alive():  # порог классификатора меняет папки: разложить заново
+                W.place(force=True)
         elif p == "/api/open":
             f = (S.ROOT / body.get("path", "")).resolve()
             root = S.ROOT.resolve()
@@ -935,6 +964,7 @@ def serve(port=PORT):
     """Запустить Worker и HTTP-сервер (без блокировки). Вернёт сервер."""
     global W
     S.DATA.mkdir(parents=True, exist_ok=True)
+    apply_settings()
     W = Worker()
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.daemon_threads = True

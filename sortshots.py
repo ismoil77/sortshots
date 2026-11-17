@@ -211,11 +211,12 @@ def save_json(path, value):
 
 
 def topics():
-    t = load_json(TOPICS, None)
+    """Список тем. Всегда новый список: его можно менять, не портя кеш."""
+    t = _cached_json(TOPICS, None)
     if t is None:
         save_json(TOPICS, DEFAULT_TOPICS)
         t = DEFAULT_TOPICS
-    return t if OTHER in t else t + [OTHER]
+    return t + ([] if OTHER in t else [OTHER])
 
 
 def sources():
@@ -427,10 +428,11 @@ def _cached_json(path, default, make=None):
         stamp = (st.st_mtime_ns, st.st_size)
     except FileNotFoundError:
         stamp = None
-    if _cache.get(path, (0,))[0] != stamp:
+    key = (path, make)  # один файл читают и как есть, и разобранным: это разные записи
+    if _cache.get(key, (0,))[0] != stamp:
         value = load_json(path, default)
-        _cache[path] = (stamp, make(value) if make else value)
-    return _cache[path][1]
+        _cache[key] = (stamp, make(value) if make else value)
+    return _cache[key][1]
 
 
 def same_screens():
@@ -448,9 +450,12 @@ def learned():
 
 def word_rules():
     """Подсказки с папкой и словами или приложением: [(регулярка или None, тема, слова, приложение)]."""
-    return _cached_json(HINTS, [], lambda hints: [
-        (words_pattern(h.get("words", "")), h["topic"], h.get("words", ""), h.get("app", ""))
-        for h in hints if h.get("topic") and (h.get("app") or words_pattern(h.get("words", "")))])
+    return _cached_json(HINTS, [], _rules)
+
+
+def _rules(hints):
+    return [(words_pattern(h.get("words", "")), h["topic"], h.get("words", ""), h.get("app", ""))
+            for h in hints if h.get("topic") and (h.get("app") or words_pattern(h.get("words", "")))]
 
 
 # Samsung и большинство Android пишут приложение в имя файла: Screenshot_20240402_130343_Calculator Plus.jpg
@@ -729,8 +734,12 @@ def clean_name(s):
 def load_placed():
     """Куда разложен каждый скриншот: {sha: путь от ROOT}. Пути относительные, чтобы папку можно было
     перенести (или открыть с другого диска/системы). Старые записи с полным путём вне ROOT пропускаем."""
+    return _cached_json(PLACED, {}, _relative)  # страница спрашивает раз в секунду: не менять, а копировать
+
+
+def _relative(raw):
     out, root = {}, ROOT.as_posix().rstrip("/") + "/"
-    for sha, p in load_json(PLACED, {}).items():
+    for sha, p in raw.items():
         p = p.replace("\\", "/")
         if p.lower().startswith(root.lower()):
             out[sha] = p[len(root):]
@@ -739,9 +748,10 @@ def load_placed():
     return out
 
 
-def place(verbose=True):
-    topic_list, res = topics(), load_results()
-    placed, taken = load_placed(), set()
+def place(verbose=True, res=None):
+    """res — уже загруженные результаты (приложение держит их в памяти и не перечитывает файл)."""
+    topic_list, res = topics(), res if res is not None else load_results()
+    placed, taken = dict(load_placed()), set()
     rows, ents = [], []
     for sha, r in sorted(res.items(), key=lambda kv: kv[1]["src"]):
         src = SRC / r["src"]

@@ -36,7 +36,7 @@ def selftest():
     assert wait_up(base + "/"), "сервер не ответил"
     html = urllib.request.urlopen(base + "/").read().decode("utf-8")
     assert "Разбор скриншотов" in html, "нет страницы"
-    for f in ("alpine.min.js", "pico.min.css"):
+    for f in ("alpine.min.js", "icon.png"):
         assert urllib.request.urlopen(f"{base}/static/{f}").status == 200, f
     with urllib.request.urlopen(base + "/api/events") as r:
         snap = json.loads(r.readline().decode("utf-8")[6:])

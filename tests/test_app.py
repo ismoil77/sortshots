@@ -363,5 +363,28 @@ class ModelInput(unittest.TestCase):
         self.assertEqual(msg["content"].count("Контакты и звонки"), 3)
 
 
+class Settings(unittest.TestCase):
+    def test_same_file_cached_raw_and_parsed(self):
+        S.save_json(S.HINTS, [{"id": 1, "text": "т", "topic": "Разное", "words": "звон"}])
+        try:
+            self.assertEqual(S._cached_json(S.HINTS, [])[0]["id"], 1)
+            self.assertEqual(S.word_rules()[0][1], "Разное")
+            self.assertEqual(S._cached_json(S.HINTS, [])[0]["id"], 1)
+        finally:
+            S.save_json(S.HINTS, [])
+
+    def test_settings_change_what_the_model_sees(self):
+        normal = S.SHOT_PIXELS
+        try:
+            post("/api/settings", {"detail": "fine", "sure": 0.8})
+            self.assertEqual((S.SHOT_PIXELS, S.NUM_CTX, S.LEARN_SURE), (1080 * 2160, 6144, 0.8))
+            snap = app.W.snapshot()["settings"]
+            self.assertEqual((snap["detail"], snap["strong"]), ("fine", True))
+            self.assertEqual(post("/api/settings", {"detail": "огромно"})["code"], 400)
+        finally:
+            post("/api/settings", {"detail": "normal", "sure": 0.5})
+        self.assertEqual((S.SHOT_PIXELS, S.NUM_CTX), (normal, 5120))
+
+
 if __name__ == "__main__":
     unittest.main()
