@@ -314,6 +314,10 @@ class Cloud(unittest.TestCase):
         self.assertFalse(S.needs_strong(shot("Код подтверждения 1234", "Переписки"), T, cloud=True))
         self.assertFalse(S.needs_strong(shot("Карта", S.SECRET), T, cloud=True))
         try:
+            S.save_json(S.LEARNED, {"x": ["Разное", 0.7]})  # уверен слабо: облако решает само
+            unsure = shot("Пост", "Соцсети и посты")
+            self.assertTrue(S.needs_strong(unsure, T, cloud=True))
+            self.assertEqual(S.final(dict(unsure, strong=dict(answer("Чек", "Банк и платежи"), cloud=True)), T)["topic"], "Банк и платежи")
             S.save_json(S.LEARNED, {"x": ["Разное", 0.9]})
             self.assertFalse(S.needs_strong(shot("Пост", "Соцсети и посты"), T, cloud=True))
         finally:
@@ -419,6 +423,15 @@ class Settings(unittest.TestCase):
         finally:
             post("/api/settings", {"detail": "normal", "sure": 0.5})
         self.assertEqual((S.SHOT_PIXELS, S.NUM_CTX), (normal, 5120))
+
+    def test_little_memory_takes_the_small_model(self):
+        try:
+            post("/api/settings", {"memory": "low", "strong": True})
+            self.assertEqual((S.FAST, app.settings()["strong"]), (S.FAST_BY_MEMORY["low"], False))
+            self.assertEqual(post("/api/settings", {"memory": "сколько-то"})["code"], 400)
+        finally:
+            post("/api/settings", {"memory": "high", "strong": True})
+        self.assertEqual(S.FAST, S.FAST_BY_MEMORY["high"])
 
 
 if __name__ == "__main__":

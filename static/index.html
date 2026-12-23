@@ -433,6 +433,15 @@
         <section class="panel">
           <h3>Скорость и точность</h3>
           <div class="opt">
+            <div><b>Память компьютера</b>
+              <div class="muted small" x-text="s.settings.memory === 'low' ? 'Модель поменьше, без перепроверки сильной моделью. Ошибается чаще.' : 'Модель точнее. Нужна видеокарта от 4 ГБ или столько же свободной оперативной памяти.'"></div></div>
+            <div class="seg" role="group" aria-label="Память компьютера">
+              <template x-for="[k, name] in [['low', 'Мало'], ['high', 'Много']]" :key="k">
+                <button :class="s.settings.memory === k && 'on'" :disabled="s.running" @click="setting(k === 'low' ? {memory: k, strong: false} : {memory: k})" x-text="name"></button>
+              </template>
+            </div>
+          </div>
+          <div class="opt">
             <div><b>Сколько видит нейросеть</b>
               <div class="muted small" x-text="{fast: 'Картинка поменьше: быстрее, мелкий текст читается хуже.', normal: 'Золотая середина: читает мелкий текст, около 5 с на скриншот с видеокартой.', fine: 'Полный размер: вдвое медленнее, для очень мелкого текста.'}[s.settings.detail]"></div></div>
             <div class="seg" role="group" aria-label="Размер картинки">
@@ -447,7 +456,7 @@
             <input type="checkbox" class="switch" :checked="s.settings.strong" @change="setting({strong: $event.target.checked})" aria-label="Перепроверка сильной моделью">
           </div>
           <div class="opt">
-            <div><b>Сомнительные — в облако, по подписке ChatGPT</b>
+            <div><b>Сомнительные отправлять в облако (подписка ChatGPT)</b>
               <div class="muted small">Вместо сильной модели. Скриншоты, в которых компьютер не уверен, и вся «Разработка» уходят в интернет, в OpenAI, через программу Codex. То, что похоже на секретное, не отправляется, но распознать его компьютер может не всегда. Тратит лимит твоей подписки.</div>
               <div class="muted small" x-show="s.codex !== 'готов'">Codex <span x-text="s.codex"></span>. Поставь его с <b>developers.openai.com/codex</b>, выполни <b>codex login</b> и открой приложение заново.</div></div>
             <input type="checkbox" class="switch" :checked="s.settings.cloud" :disabled="s.codex !== 'готов' && !s.settings.cloud" @change="setCloud($event.target)" aria-label="Перепроверка в облаке по подписке ChatGPT">
@@ -482,7 +491,7 @@
               <div class="muted small" x-text="name"></div>
               <div class="meter thin" x-show="m.status === 'качается'"><i :style="'width:' + m.pct + '%'"></i></div>
               <button class="btn sm" style="margin-top:.4rem" x-show="['нет', 'ошибка'].includes(m.status)" @click="post('/api/pull', {model: name})"
-                      x-text="name.includes(':8b') ? 'Скачать (около 6 ГБ)' : 'Скачать (около 3,3 ГБ)'"></button>
+                      x-text="name.includes(':8b') ? 'Скачать (около 6 ГБ)' : name.includes(':2b') ? 'Скачать (около 2,7 ГБ)' : 'Скачать (около 3,3 ГБ)'"></button>
             </div>
           </template>
           <div class="model">
@@ -594,7 +603,7 @@
 <script>
 function app() {
   return {
-    s: { settings: { strong: true, cloud: false, detail: 'normal', sure: 0.5 }, total: 0, fast_done: 0, strong_done: 0, strong_need: 0, current: [], recent: [],
+    s: { settings: { memory: 'high', strong: true, cloud: false, detail: 'normal', sure: 0.5 }, total: 0, fast_done: 0, strong_done: 0, strong_need: 0, current: [], recent: [],
          tree: [], samples: {}, learned: 0, models: {}, errors: [], phone: {}, setup: {}, windows: false, hints: [], queue: 0, speed: {},
          topics: [], phase: 'idle', msg: '', root: '' },
     view: 'home',

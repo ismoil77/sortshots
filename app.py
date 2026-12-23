@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Приложение для разбора скриншотов: живой прогресс, папки, проверка. http://127.0.0.1:8765"""
-import json, re, mimetypes, shutil, socket, subprocess, sys, threading, time, traceback, urllib.request
+import json, mimetypes, os, re, shutil, socket, subprocess, sys, threading, time, traceback, urllib.request
 from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -723,12 +723,14 @@ DETAIL = {"fast": 736 * 1472, "normal": S.SHOT_PIXELS, "fine": 1080 * 2160}
 
 
 def settings():
-    return {"strong": True, "cloud": False, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
+    return {"memory": "high", "strong": True, "cloud": False, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
 
 
 def apply_settings():
     """Настройки из окна «Настройки» — в константы разбора."""
     st = settings()
+    if "SORTSHOTS_FAST" not in os.environ:
+        S.FAST = S.FAST_BY_MEMORY.get(st["memory"], S.FAST_BY_MEMORY["high"])
     S.SHOT_PIXELS = DETAIL.get(st["detail"], DETAIL["normal"])
     S.NUM_CTX = 6144 if S.SHOT_PIXELS > DETAIL["normal"] else 5120  # полный размер в обычное окно не влезает
     S.LEARN_SURE = min(0.95, max(0.3, float(st["sure"])))
@@ -938,15 +940,22 @@ class H(BaseHTTPRequestHandler):
             t = [x.strip() for x in body["topics"] if x.strip()]
             S.save_json(S.TOPICS, t)
         elif p == "/api/settings":
-            new = {k: body[k] for k in ("strong", "cloud", "detail", "sure") if k in body}
-            if new.get("detail", "normal") not in DETAIL or not 0.3 <= float(new.get("sure", 0.5)) <= 0.95:
+            new = {k: body[k] for k in ("memory", "strong", "cloud", "detail", "sure") if k in body}
+            if new.get("memory", "high") not in S.FAST_BY_MEMORY or new.get("detail", "normal") not in DETAIL or not 0.3 <= float(new.get("sure", 0.5)) <= 0.95:
                 return self.send({"ok": False, "error": "нет такой настройки"}, code=400)
+            if "memory" in new and W.thread_alive():
+                return self.send({"ok": False, "error": "во время разбора модель не меняется"}, code=400)
+            if new.get("memory") == "low":  # сильная модель (6 ГБ) туда не влезет
+                new["strong"] = False
             if new.get("cloud"):
                 W.codex = S.codex_ready()
                 if new["cloud"] is not True or W.codex != "готов":
                     return self.send({"ok": False, "error": "Codex " + W.codex}, code=400)
             S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), **new))
             apply_settings()
+            if "memory" in new:
+                W.models = {}
+                threading.Thread(target=W.check_models, daemon=True).start()
             if "sure" in new and not W.thread_alive():  # порог классификатора меняет папки: разложить заново
                 W.place(force=True)
         elif p == "/api/open":

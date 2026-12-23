@@ -34,6 +34,8 @@ LEARNED = DATA / "learned.json"        # что думает классифик�
 # С какой уверенности классификатор спорит с нейросетью. На 100 проверочных скриншотах: нейросеть одна 72 %,
 # с ним при 0.5 — 84 % (93 % там, где тема однозначна)
 LEARN_SURE = 0.5
+# С облаком порог выше: где классификатор уверен на 0.9, он прав в 94 % случаев, а на остальных (пятая часть) — в 50 %
+CLOUD_SURE = 0.9
 # Сходство «тот же экран» (similar.py). На настоящих скриншотах при 0.97 и выше разные темы у пары почти всегда
 # ошибка нейросети (одинаковые экраны набора номера в трёх разных папках), поэтому пример владельца решает сам.
 SAME_SCREEN = 0.97
@@ -50,7 +52,9 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW if WIN else 0  # на Windows не ми�
 APP_DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "Sortshots"
 
 OLLAMA = "http://127.0.0.1:11434"
-FAST = os.environ.get("SORTSHOTS_FAST", "qwen3-vl:4b-instruct")
+# На 100 проверочных скриншотах qwen3.5:4b одна — 78 %, qwen3-vl:4b-instruct — 66 % при той же видеопамяти
+FAST_BY_MEMORY = {"low": "qwen3.5:2b", "high": "qwen3.5:4b"}
+FAST = os.environ.get("SORTSHOTS_FAST", FAST_BY_MEMORY["high"])
 STRONG = os.environ.get("SORTSHOTS_STRONG", "qwen3-vl:8b-instruct")
 CLOUD = "codex"  # облако по подписке ChatGPT: официальная программа Codex, вход в неё пользователь делает сам
 PHONE_DIRS = ["/sdcard/Pictures/Screenshots", "/sdcard/DCIM/Screenshots"]
@@ -616,9 +620,10 @@ def final(r, topic_list):
     ov = _cached_json(OVERRIDES, {}).get(r["sha"])
     fast, strong = r.get("fast"), r.get("strong")
     guess = learned().get(r["sha"])
-    if not (guess and guess[1] >= LEARN_SURE and guess[0] in topic_list):
-        guess = None
     best = strong or fast
+    sure = max(LEARN_SURE, CLOUD_SURE) if (best or {}).get("cloud") else LEARN_SURE
+    if not (guess and guess[1] >= sure and guess[0] in topic_list):
+        guess = None
     if not best:
         quick = labels().get(r["sha"]) or (guess and guess[0])
         if not quick:
@@ -684,7 +689,7 @@ def needs_strong(r, topic_list, cloud=False):
     if cloud and (f["topic"] == SECRET or final(r, topic_list)["topic"] == SECRET):
         return False
     guess = learned().get(r["sha"])
-    if guess and guess[1] >= LEARN_SURE:  # папку уже знает классификатор: сильная модель (в 8 раз медленнее)
+    if guess and guess[1] >= (max(LEARN_SURE, CLOUD_SURE) if cloud else LEARN_SURE):  # папку уже знает классификатор: сильная модель (в 8 раз медленнее)
         return guess[0].startswith("Разработка/")  # нужна только ради имён и ссылок в «Разработке»
     if cloud:
         return r["sha"] not in labels()
