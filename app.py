@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Приложение для разбора скриншотов: живой прогресс, папки, проверка. http://127.0.0.1:8765"""
-import json, re, mimetypes, shutil, socket, subprocess, sys, threading, time, traceback, urllib.request
+import json, mimetypes, os, re, shutil, socket, subprocess, sys, threading, time, traceback, urllib.request
 from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -33,6 +33,7 @@ class Worker:
         self.errors = deque(maxlen=20)
         self.stats = {}
         self.models = {}
+        self.codex = ""  # облако: «готов», «нет входа», «не установлен»
         self.phone = {}
         self.setup = {"ollama": "проверяю"}
         self.res = S.load_results()
@@ -52,12 +53,17 @@ class Worker:
             topics = S.topics()
             fast_done = sum(1 for s in self.by if "fast" in self.res.get(s, {}))
             strong_need = sum(1 for s in self.by if self.res.get(s, {}).get("fast")
-                              and (S.needs_strong(self.res[s], topics) or self.res[s].get("strong")))
+                              and (S.needs_strong(self.res[s], topics, settings()["cloud"]) or self.res[s].get("strong")))
             strong_done = sum(1 for s in self.by if self.res.get(s, {}).get("strong"))
-            placed = S.load_placed()
-            tree = Counter(str(PurePosixPath(p).parent) for s, p in placed.items() if s in self.by)
+            tree, samples = Counter(), {}
+            for s, p in sorted(S.load_placed().items(), key=lambda kv: kv[1]):  # имя начинается с даты
+                if s in self.by:
+                    folder = p.rpartition("/")[0]
+                    tree[folder] += 1
+                    samples.setdefault(folder, deque(maxlen=3)).append(s)  # три самых свежих — на обложку папки
             for t in topics + [S.CHECK]:  # пустые папки тоже показываем, чтобы структура была видна сразу
                 tree.setdefault(t, 0)
+            queue = len(S._cached_json(S.QUEUE, []))
             now = time.time()
             return {
                 "phase": self.phase, "msg": self.msg,
@@ -68,13 +74,14 @@ class Worker:
                 "speed": {k: self.speed(k) for k in ("fast", "strong")},
                 "current": [dict(v, sha=k, secs=round(now - v["since"])) for k, v in self.current.items()],
                 "recent": list(self.recent)[::-1],
-                "tree": sorted(tree.items()),
+                "tree": sorted(tree.items()), "samples": {k: list(v)[::-1] for k, v in samples.items()},
+                "learned": sum(1 for g in S.learned().values() if g[1] >= S.LEARN_SURE),
                 "models": self.models, "phone": self.phone, "setup": self.setup, "similar": self.sim_status, "windows": S.WIN,
                 "errors": list(self.errors)[::-1],
                 "root": str(S.ROOT), "topics": topics,
-                "settings": settings(),
-                "queue": len(S.load_json(S.QUEUE, [])), "hints": S.load_json(S.HINTS, []),
-                "undo": (S.load_json(UNDO, []) or [{}])[-1].get("label"),
+                "settings": settings(), "codex": self.codex,
+                "queue": queue, "hints": S._cached_json(S.HINTS, []),
+                "undo": (S._cached_json(UNDO, []) or [{}])[-1].get("label"),
             }
 
     def speed(self, stage):
@@ -84,9 +91,9 @@ class Worker:
         return sum(st["times"]) / len(st["times"]) / st["workers"]  # секунд на скриншот с учётом параллельности
 
     def eta(self, fast_done, strong_need, strong_done):
-        left_fast = len(self.by) - fast_done + len(S.load_json(S.QUEUE, []))
+        left_fast = len(self.by) - fast_done + len(S._cached_json(S.QUEUE, []))
         minutes = left_fast * (self.speed("fast") or 4.0)
-        if settings()["strong"]:
+        if settings()["strong"] or settings()["cloud"]:
             share = strong_need / fast_done if fast_done else 0.3  # какая доля уйдёт на перепроверку
             minutes += (strong_need - strong_done + left_fast * share) * (self.speed("strong") or 40.0)
         return round(minutes / 60, 1)
@@ -101,6 +108,7 @@ class Worker:
             return None
 
     def check_models(self):
+        self.codex = S.codex_ready()
         try:
             S.ensure_ollama()
         except S.OllamaMissing:
@@ -217,7 +225,9 @@ class Worker:
             t0 = time.time()
             if force or t0 - self.last_groups > 60:
                 self.update_groups()
-            S.place(verbose=False)
+            with self.lock:
+                res = dict(self.res)
+            S.place(verbose=False, res=res)
             self.last_place = time.time()
             self.place_secs = self.last_place - t0
             placed = S.load_placed()
@@ -266,8 +276,10 @@ class Worker:
             self.msg = f"{label or STAGE_NAMES[stage]}: {len(todo)} шт."
         self.stats[stage] = {"times": deque(maxlen=20), "workers": workers}
         it, it_lock = iter(todo), threading.Lock()
+        fails = 0  # неудач облака подряд
 
         def loop():
+            nonlocal fails
             while not self.stop.is_set():
                 while self.pause.is_set() and not self.stop.is_set():
                     time.sleep(0.3)
@@ -286,6 +298,7 @@ class Worker:
                         similar = None
                         self.errors.append(f"поиск похожих: {e}")
                     out = S.ask(model, p, topics, sha=sha, similar=similar)
+                    fails = 0
                     S.append_result({"sha": sha, "src": p.relative_to(S.SRC).as_posix(), stage: out})
                     with self.lock:
                         r = self.res.setdefault(sha, {"sha": sha, "src": p.relative_to(S.SRC).as_posix()})
@@ -304,6 +317,10 @@ class Worker:
                 except Exception as e:  # битый файл или сбой модели: записываем и идём дальше
                     self.errors.append(f"{p.name}: {e}")
                     self.failed(sha)
+                    fails += 1
+                    if model == S.CLOUD and fails >= 3:  # лимит подписки или нет входа: дальше слать незачем
+                        self.errors.append("Облако не отвечает, остальное осталось как разложил компьютер")
+                        return
                 finally:
                     self.current.pop(sha, None)
 
@@ -330,7 +347,7 @@ class Worker:
             self.pull(S.FAST)
             self.fetch_similar()
             strong = threading.Thread(target=self.pull, args=(S.STRONG,), daemon=True)
-            if settings()["strong"]:  # выключена — 6 ГБ не качаем
+            if settings()["strong"] and not settings()["cloud"]:  # выключена — 6 ГБ не качаем
                 strong.start()  # сильная модель докачивается, пока работает быстрая
             topics = S.topics()
             self.by = dict(S.index_sources())
@@ -344,17 +361,19 @@ class Worker:
                 if self.stop.is_set():
                     return
                 self.place(force=True)
-                if not settings()["strong"]:
+                cloud = settings()["cloud"]
+                if not settings()["strong"] and not cloud:
                     if self.queue_left():
                         continue
                     self.phase, self.msg = "done", "Готово (без перепроверки сильной моделью)."
                     return
-                if self.models.get(S.STRONG, {}).get("status") != "готова":
+                if not cloud and self.models.get(S.STRONG, {}).get("status") != "готова":
                     self.phase, self.msg = "models", "Жду, пока докачается сильная модель"
                     strong.join() if strong.is_alive() else self.pull(S.STRONG)  # включили уже во время разбора
                 topics = S.topics()
-                todo = [(s, self.by[s]) for s, r in list(self.res.items()) if s in self.by and S.needs_strong(r, topics)]
-                self.run_pass(todo, S.STRONG, "strong", topics, 1)
+                todo = [(s, self.by[s]) for s, r in list(self.res.items()) if s in self.by and S.needs_strong(r, topics, cloud)]
+                self.run_pass(todo, S.CLOUD if cloud else S.STRONG, "strong", topics, 1,
+                              label="перепроверка в облаке" if cloud else None)
                 if self.stop.is_set():
                     return
                 if not self.queue_left():  # пока шла сильная модель, могли попросить переразобрать
@@ -406,7 +425,7 @@ class Worker:
     def add_new_topics(self):
         """Темы, которые появились в новой версии, добавить к своим один раз (если удалишь — не вернутся)."""
         st = settings()
-        added = st.get("topics_added", [])
+        added = list(st.get("topics_added", []))
         for t in (S.SECRET,):
             if t not in added:
                 S.add_topic(t)
@@ -614,8 +633,11 @@ class Worker:
                 (S.DATA / h["crop"]).unlink(missing_ok=True)
         S.save_json(S.HINTS, [h for h in hints if h["id"] != hid])
 
+    def thread_alive(self):
+        return bool(self.thread and self.thread.is_alive())
+
     def start(self, source=None):
-        if self.thread and self.thread.is_alive():
+        if self.thread_alive():
             return False
         self.thread = threading.Thread(target=self.run, args=(source,), daemon=True)
         self.thread.start()
@@ -696,8 +718,22 @@ class Worker:
         self.place(force=True)
 
 
+# Сколько точек скриншота видит нейросеть. Замер на RTX 4050: 736×1472 ~5 с, 900×1800 ~5.7 с, 1080×2160 ~11.7 с
+DETAIL = {"fast": 736 * 1472, "normal": S.SHOT_PIXELS, "fine": 1080 * 2160}
+
+
 def settings():
-    return S.load_json(SETTINGS, {"strong": True})
+    return {"memory": "high", "strong": True, "cloud": False, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
+
+
+def apply_settings():
+    """Настройки из окна «Настройки» — в константы разбора."""
+    st = settings()
+    if "SORTSHOTS_FAST" not in os.environ:
+        S.FAST = S.FAST_BY_MEMORY.get(st["memory"], S.FAST_BY_MEMORY["high"])
+    S.SHOT_PIXELS = DETAIL.get(st["detail"], DETAIL["normal"])
+    S.NUM_CTX = 6144 if S.SHOT_PIXELS > DETAIL["normal"] else 5120  # полный размер в обычное окно не влезает
+    S.LEARN_SURE = min(0.95, max(0.3, float(st["sure"])))
 
 
 W = None
@@ -904,7 +940,24 @@ class H(BaseHTTPRequestHandler):
             t = [x.strip() for x in body["topics"] if x.strip()]
             S.save_json(S.TOPICS, t)
         elif p == "/api/settings":
-            S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), strong=bool(body.get("strong"))))
+            new = {k: body[k] for k in ("memory", "strong", "cloud", "detail", "sure") if k in body}
+            if new.get("memory", "high") not in S.FAST_BY_MEMORY or new.get("detail", "normal") not in DETAIL or not 0.3 <= float(new.get("sure", 0.5)) <= 0.95:
+                return self.send({"ok": False, "error": "нет такой настройки"}, code=400)
+            if "memory" in new and W.thread_alive():
+                return self.send({"ok": False, "error": "во время разбора модель не меняется"}, code=400)
+            if new.get("memory") == "low":  # сильная модель (6 ГБ) туда не влезет
+                new["strong"] = False
+            if new.get("cloud"):
+                W.codex = S.codex_ready()
+                if new["cloud"] is not True or W.codex != "готов":
+                    return self.send({"ok": False, "error": "Codex " + W.codex}, code=400)
+            S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), **new))
+            apply_settings()
+            if "memory" in new:
+                W.models = {}
+                threading.Thread(target=W.check_models, daemon=True).start()
+            if "sure" in new and not W.thread_alive():  # порог классификатора меняет папки: разложить заново
+                W.place(force=True)
         elif p == "/api/open":
             f = (S.ROOT / body.get("path", "")).resolve()
             root = S.ROOT.resolve()
@@ -935,6 +988,7 @@ def serve(port=PORT):
     """Запустить Worker и HTTP-сервер (без блокировки). Вернёт сервер."""
     global W
     S.DATA.mkdir(parents=True, exist_ok=True)
+    apply_settings()
     W = Worker()
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.daemon_threads = True

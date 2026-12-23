@@ -306,6 +306,45 @@ class Learning(unittest.TestCase):
             S.save_json(S.LEARNED, {})
 
 
+class Cloud(unittest.TestCase):
+    def test_only_unsure_and_never_secret(self):
+        T = S.topics()
+        shot = lambda title, topic: {"sha": "x", "src": "a.png", "fast": answer(title, topic)}
+        self.assertTrue(S.needs_strong(shot("Пост", "Соцсети и посты"), T, cloud=True))
+        self.assertFalse(S.needs_strong(shot("Код подтверждения 1234", "Переписки"), T, cloud=True))
+        self.assertFalse(S.needs_strong(shot("Карта", S.SECRET), T, cloud=True))
+        try:
+            S.save_json(S.LEARNED, {"x": ["Разное", 0.7]})  # уверен слабо: облако решает само
+            unsure = shot("Пост", "Соцсети и посты")
+            self.assertTrue(S.needs_strong(unsure, T, cloud=True))
+            self.assertEqual(S.final(dict(unsure, strong=dict(answer("Чек", "Банк и платежи"), cloud=True)), T)["topic"], "Банк и платежи")
+            S.save_json(S.LEARNED, {"x": ["Разное", 0.9]})
+            self.assertFalse(S.needs_strong(shot("Пост", "Соцсети и посты"), T, cloud=True))
+        finally:
+            S.save_json(S.LEARNED, {})
+
+    def test_codex_gets_one_picture_and_its_answer_wins(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(cmd=cmd, text=kw["input"], schema=json.loads(Path(cmd[cmd.index("--output-schema") + 1]).read_text(encoding="utf-8")))
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(answer("Чек", "Банк и платежи")), encoding="utf-8")
+            return type("R", (), {"returncode": 0})()
+
+        old, which = S.run, S.shutil.which
+        S.run, S.shutil.which = fake_run, lambda name: "/bin/" + name
+        try:
+            example = {"kind": "shot", "topic": "Разное", "text": "", "path": S.SRC / "DCIM" / "wifi.png"}
+            out = S.ask(S.CLOUD, S.SRC / "DCIM" / "money.png", S.topics(), similar=[(0.9, example)])
+        finally:
+            S.run, S.shutil.which = old, which
+        self.assertEqual(seen["cmd"].count("-i"), 1)  # картинка примера наружу не ушла
+        self.assertIn("shell_tool", seen["cmd"])
+        self.assertFalse(seen["schema"]["properties"]["entities"]["items"]["additionalProperties"])
+        f = S.final({"sha": "x", "src": "a.png", "fast": answer("Пост", "Соцсети и посты"), "strong": out}, S.topics())
+        self.assertEqual((f["topic"], f["why"]), ("Банк и платежи", "проверено в облаке"))
+
+
 class AppRules(unittest.TestCase):
     def calc(self, i):
         return sha_of(f"Screenshot_2024010{i}_10000{i}_Calculator Plus.png")
@@ -361,6 +400,38 @@ class ModelInput(unittest.TestCase):
         msg = S.examples_messages(ex)[0]
         self.assertEqual(len(msg["images"]), 1)
         self.assertEqual(msg["content"].count("Контакты и звонки"), 3)
+
+
+class Settings(unittest.TestCase):
+    def test_same_file_cached_raw_and_parsed(self):
+        S.save_json(S.HINTS, [{"id": 1, "text": "т", "topic": "Разное", "words": "звон"}])
+        try:
+            self.assertEqual(S._cached_json(S.HINTS, [])[0]["id"], 1)
+            self.assertEqual(S.word_rules()[0][1], "Разное")
+            self.assertEqual(S._cached_json(S.HINTS, [])[0]["id"], 1)
+        finally:
+            S.save_json(S.HINTS, [])
+
+    def test_settings_change_what_the_model_sees(self):
+        normal = S.SHOT_PIXELS
+        try:
+            post("/api/settings", {"detail": "fine", "sure": 0.8})
+            self.assertEqual((S.SHOT_PIXELS, S.NUM_CTX, S.LEARN_SURE), (1080 * 2160, 6144, 0.8))
+            snap = app.W.snapshot()["settings"]
+            self.assertEqual((snap["detail"], snap["strong"]), ("fine", True))
+            self.assertEqual(post("/api/settings", {"detail": "огромно"})["code"], 400)
+        finally:
+            post("/api/settings", {"detail": "normal", "sure": 0.5})
+        self.assertEqual((S.SHOT_PIXELS, S.NUM_CTX), (normal, 5120))
+
+    def test_little_memory_takes_the_small_model(self):
+        try:
+            post("/api/settings", {"memory": "low", "strong": True})
+            self.assertEqual((S.FAST, app.settings()["strong"]), (S.FAST_BY_MEMORY["low"], False))
+            self.assertEqual(post("/api/settings", {"memory": "сколько-то"})["code"], 400)
+        finally:
+            post("/api/settings", {"memory": "high", "strong": True})
+        self.assertEqual(S.FAST, S.FAST_BY_MEMORY["high"])
 
 
 if __name__ == "__main__":
