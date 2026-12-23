@@ -8,7 +8,7 @@
   sortshots app      приложение с живым прогрессом и проверкой: http://127.0.0.1:8765
 """
 import argparse, base64, hashlib, io, json, os, random, re, shutil, subprocess, zipfile
-import sys, threading, time, urllib.error, urllib.request, zlib
+import sys, tempfile, threading, time, urllib.error, urllib.request, zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -52,6 +52,7 @@ APP_DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "shar
 OLLAMA = "http://127.0.0.1:11434"
 FAST = os.environ.get("SORTSHOTS_FAST", "qwen3-vl:4b-instruct")
 STRONG = os.environ.get("SORTSHOTS_STRONG", "qwen3-vl:8b-instruct")
+CLOUD = "codex"  # облако по подписке ChatGPT: официальная программа Codex, вход в неё пользователь делает сам
 PHONE_DIRS = ["/sdcard/Pictures/Screenshots", "/sdcard/DCIM/Screenshots"]
 EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -509,7 +510,8 @@ def add_topic(name):
 def ask(model, path, topic_list, host=OLLAMA, sha=None, similar=None, pixels=None, stats=None):
     """stats — словарь, куда записать, сколько токенов прочитано и сколько секунд ушло (для замеров)."""
     try:
-        return _ask(model, path, topic_list, host, sha, similar, pixels, stats, image=True)
+        # в облако уходит только сам скриншот: картинки других скриншотов (примеры) не отправляем
+        return _ask(model, path, topic_list, host, sha, similar, pixels, stats, image=model != CLOUD)
     except urllib.error.HTTPError as e:
         if e.code != 400 or b"exceeds" not in e.read():
             raise
@@ -534,11 +536,16 @@ def _ask(model, path, topic_list, host, sha, similar, pixels, stats, image):
             {"role": "system", "content": PROMPT.format(topics=topic_lines(topic_list or DEFAULT_TOPICS))},
             *examples_messages(similar, image and not (note or {}).get("crop")), user],
     }
-    req = urllib.request.Request(host + "/api/chat", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        resp = json.loads(r.read())
+    if model == CLOUD:
+        resp = ask_codex(body["messages"], body["format"])
+    else:
+        req = urllib.request.Request(host + "/api/chat", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            resp = json.loads(r.read())
     out = json.loads(resp["message"]["content"])
+    if model == CLOUD:
+        out["cloud"] = True
     if stats is not None:
         stats.update(prompt=resp.get("prompt_eval_count"), answer=resp.get("eval_count"),
                      seconds=round(resp.get("total_duration", 0) / 1e9, 2))
@@ -546,6 +553,45 @@ def _ask(model, path, topic_list, host, sha, similar, pixels, stats, image):
     if similar:  # на какие примеры опиралась: нужно, чтобы поймать спор с примером владельца
         out["similar"] = [{"score": sc, "topic": e.get("topic", ""), "kind": e["kind"]} for sc, e in similar]
     return out
+
+
+def codex_ready():
+    """Codex установлен и в него вошли: «готов», «нет входа» или «не установлен»."""
+    exe = shutil.which("codex")
+    if not exe:
+        return "не установлен"
+    try:
+        return "готов" if run([exe, "login", "status"], capture_output=True, timeout=20).returncode == 0 else "нет входа"
+    except (OSError, subprocess.TimeoutExpired):
+        return "нет входа"
+
+
+def strict(node):
+    """Схема ответа для Codex: ему нужно явное «других полей нет» у каждого объекта."""
+    if node["type"] == "object":
+        return dict(node, additionalProperties=False, properties={k: strict(v) for k, v in node["properties"].items()})
+    return dict(node, items=strict(node["items"])) if node["type"] == "array" else node
+
+
+def ask_codex(messages, fmt):
+    """Тот же вопрос, но через Codex. Ключей и паролей приложение не видит: вход хранит сам Codex.
+    Без команд оболочки и в пустой папке: текст на скриншоте не должен заставить его что-то сделать."""
+    exe = shutil.which("codex")
+    if not exe:
+        raise RuntimeError("Codex не установлен")
+    with tempfile.TemporaryDirectory(prefix="sortshots-") as tmp:
+        tmp, pics = Path(tmp), []
+        for b in (b for m in messages for b in m.get("images", [])):
+            pics += ["-i", str(tmp / f"{len(pics)}.jpg")]
+            Path(pics[-1]).write_bytes(base64.b64decode(b))
+        (tmp / "schema.json").write_text(json.dumps(strict(fmt), ensure_ascii=False), encoding="utf-8")
+        r = run([exe, "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only",
+                 "--disable", "shell_tool", "-C", str(tmp), "--output-schema", str(tmp / "schema.json"),
+                 "-o", str(tmp / "out.json"), *pics, "-"],
+                input="\n\n".join(m["content"] for m in messages), capture_output=True, text=True, encoding="utf-8", timeout=300)
+        if r.returncode or not (tmp / "out.json").exists():
+            raise RuntimeError("Codex не ответил (вход или лимит подписки?): " + (r.stderr or r.stdout).strip()[-200:])
+        return {"message": {"content": (tmp / "out.json").read_text(encoding="utf-8")}}
 
 
 def analyze(items, model, stage, topic_list, workers=1):
@@ -584,11 +630,11 @@ def final(r, topic_list):
     # Самооценке маленькой модели верить нельзя (почти всегда 0.95), поэтому главный сигнал —
     # согласие двух моделей. Разошлись — решает человек в «Проверить».
     topic = best["topic"] if best["topic"] in topic_list else CHECK
-    if strong and fast and strong["topic"] != fast["topic"]:
+    if strong and fast and strong["topic"] != fast["topic"] and not strong.get("cloud"):  # облаку верим: оно точнее
         topic = CHECK
     elif max((x["confidence"] for x in (fast, strong) if x), default=1) < 0.7:
         topic = CHECK
-    why = ""
+    why = "проверено в облаке" if best.get("cloud") else ""
     # Почти одинаковые экраны — туда же, куда большинство таких же (нейросеть иногда кладёт их по-разному)
     group = same_screens().get(r["sha"])
     if group and group[0] in topic_list and topic != CHECK:
@@ -630,13 +676,18 @@ def final(r, topic_list):
     return out
 
 
-def needs_strong(r, topic_list):
+def needs_strong(r, topic_list, cloud=False):
+    """cloud — перепроверяет облако: туда идёт всё, в чём локальный разбор не уверен, кроме секретного."""
     f = r.get("fast")
     if not f or r.get("strong"):
+        return False
+    if cloud and (f["topic"] == SECRET or final(r, topic_list)["topic"] == SECRET):
         return False
     guess = learned().get(r["sha"])
     if guess and guess[1] >= LEARN_SURE:  # папку уже знает классификатор: сильная модель (в 8 раз медленнее)
         return guess[0].startswith("Разработка/")  # нужна только ради имён и ссылок в «Разработке»
+    if cloud:
+        return r["sha"] not in labels()
     return f["confidence"] < 0.8 or f["topic"].startswith("Разработка/") or f["topic"] not in topic_list
 
 

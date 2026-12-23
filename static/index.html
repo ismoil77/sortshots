@@ -294,7 +294,7 @@
       <section class="panel" x-show="!s.total && !s.running">
         <h2>Скриншотов пока нет</h2>
         <ol class="start">
-          <li x-show="needsSetup()">Открой <a href="#" @click.prevent="view = 'settings'">Настройки</a> и поставь Ollama и быструю модель. Нейросеть работает на этом компьютере, в интернет ничего не уходит.</li>
+          <li x-show="needsSetup()">Открой <a href="#" @click.prevent="view = 'settings'">Настройки</a> и поставь Ollama и быструю модель. Нейросеть работает на этом компьютере, в интернет ничего не уходит, пока сам не включишь облако в «Настройках».</li>
           <li>Нажми «Выбрать папку» и укажи папку со скриншотами. Оригиналы остаются на месте, приложение работает с копиями.</li>
           <li>Или подключи телефон кабелем и нажми «С телефона»: скопируется только папка Screenshots.</li>
         </ol>
@@ -446,6 +446,12 @@
               <div class="muted small">Вторая модель (8B, ещё 6 ГБ) перечитывает скриншоты про разработку: точнее имена и ссылки, но около 40 с на штуку.</div></div>
             <input type="checkbox" class="switch" :checked="s.settings.strong" @change="setting({strong: $event.target.checked})" aria-label="Перепроверка сильной моделью">
           </div>
+          <div class="opt">
+            <div><b>Сомнительные — в облако, по подписке ChatGPT</b>
+              <div class="muted small">Вместо сильной модели. Скриншоты, в которых компьютер не уверен, и вся «Разработка» уходят в интернет, в OpenAI, через программу Codex. То, что похоже на секретное, не отправляется, но распознать его компьютер может не всегда. Тратит лимит твоей подписки.</div>
+              <div class="muted small" x-show="s.codex !== 'готов'">Codex <span x-text="s.codex"></span>. Поставь его с <b>developers.openai.com/codex</b>, выполни <b>codex login</b> и открой приложение заново.</div></div>
+            <input type="checkbox" class="switch" :checked="s.settings.cloud" :disabled="s.codex !== 'готов' && !s.settings.cloud" @change="setCloud($event.target)" aria-label="Перепроверка в облаке по подписке ChatGPT">
+          </div>
           <div class="opt" style="display:block">
             <b>Когда верить обучению</b>
             <div class="muted small">Классификатор учится на твоих исправлениях и раскладывает сам, если уверен хотя бы на
@@ -588,7 +594,7 @@
 <script>
 function app() {
   return {
-    s: { settings: { strong: true, detail: 'normal', sure: 0.5 }, total: 0, fast_done: 0, strong_done: 0, strong_need: 0, current: [], recent: [],
+    s: { settings: { strong: true, cloud: false, detail: 'normal', sure: 0.5 }, total: 0, fast_done: 0, strong_done: 0, strong_need: 0, current: [], recent: [],
          tree: [], samples: {}, learned: 0, models: {}, errors: [], phone: {}, setup: {}, windows: false, hints: [], queue: 0, speed: {},
          topics: [], phase: 'idle', msg: '', root: '' },
     view: 'home',
@@ -613,6 +619,13 @@ function app() {
     async setting(change) {
       Object.assign(this.s.settings, change);
       await this.post('/api/settings', change);
+    },
+    async setCloud(box) {
+      if (box.checked && !confirm('Скриншоты, в которых компьютер не уверен, будут уходить в интернет, в OpenAI, через твою подписку ChatGPT. Включить?')) {
+        box.checked = false;
+        return;
+      }
+      await this.setting({ cloud: box.checked });
     },
     async loadSugg() {
       try { this.sugg = await (await fetch('/api/suggestions')).json(); } catch (e) {}

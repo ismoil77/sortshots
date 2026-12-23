@@ -306,6 +306,41 @@ class Learning(unittest.TestCase):
             S.save_json(S.LEARNED, {})
 
 
+class Cloud(unittest.TestCase):
+    def test_only_unsure_and_never_secret(self):
+        T = S.topics()
+        shot = lambda title, topic: {"sha": "x", "src": "a.png", "fast": answer(title, topic)}
+        self.assertTrue(S.needs_strong(shot("Пост", "Соцсети и посты"), T, cloud=True))
+        self.assertFalse(S.needs_strong(shot("Код подтверждения 1234", "Переписки"), T, cloud=True))
+        self.assertFalse(S.needs_strong(shot("Карта", S.SECRET), T, cloud=True))
+        try:
+            S.save_json(S.LEARNED, {"x": ["Разное", 0.9]})
+            self.assertFalse(S.needs_strong(shot("Пост", "Соцсети и посты"), T, cloud=True))
+        finally:
+            S.save_json(S.LEARNED, {})
+
+    def test_codex_gets_one_picture_and_its_answer_wins(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(cmd=cmd, text=kw["input"], schema=json.loads(Path(cmd[cmd.index("--output-schema") + 1]).read_text(encoding="utf-8")))
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(answer("Чек", "Банк и платежи")), encoding="utf-8")
+            return type("R", (), {"returncode": 0})()
+
+        old, which = S.run, S.shutil.which
+        S.run, S.shutil.which = fake_run, lambda name: "/bin/" + name
+        try:
+            example = {"kind": "shot", "topic": "Разное", "text": "", "path": S.SRC / "DCIM" / "wifi.png"}
+            out = S.ask(S.CLOUD, S.SRC / "DCIM" / "money.png", S.topics(), similar=[(0.9, example)])
+        finally:
+            S.run, S.shutil.which = old, which
+        self.assertEqual(seen["cmd"].count("-i"), 1)  # картинка примера наружу не ушла
+        self.assertIn("shell_tool", seen["cmd"])
+        self.assertFalse(seen["schema"]["properties"]["entities"]["items"]["additionalProperties"])
+        f = S.final({"sha": "x", "src": "a.png", "fast": answer("Пост", "Соцсети и посты"), "strong": out}, S.topics())
+        self.assertEqual((f["topic"], f["why"]), ("Банк и платежи", "проверено в облаке"))
+
+
 class AppRules(unittest.TestCase):
     def calc(self, i):
         return sha_of(f"Screenshot_2024010{i}_10000{i}_Calculator Plus.png")

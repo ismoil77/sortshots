@@ -33,6 +33,7 @@ class Worker:
         self.errors = deque(maxlen=20)
         self.stats = {}
         self.models = {}
+        self.codex = ""  # облако: «готов», «нет входа», «не установлен»
         self.phone = {}
         self.setup = {"ollama": "проверяю"}
         self.res = S.load_results()
@@ -52,7 +53,7 @@ class Worker:
             topics = S.topics()
             fast_done = sum(1 for s in self.by if "fast" in self.res.get(s, {}))
             strong_need = sum(1 for s in self.by if self.res.get(s, {}).get("fast")
-                              and (S.needs_strong(self.res[s], topics) or self.res[s].get("strong")))
+                              and (S.needs_strong(self.res[s], topics, settings()["cloud"]) or self.res[s].get("strong")))
             strong_done = sum(1 for s in self.by if self.res.get(s, {}).get("strong"))
             tree, samples = Counter(), {}
             for s, p in sorted(S.load_placed().items(), key=lambda kv: kv[1]):  # имя начинается с даты
@@ -78,7 +79,7 @@ class Worker:
                 "models": self.models, "phone": self.phone, "setup": self.setup, "similar": self.sim_status, "windows": S.WIN,
                 "errors": list(self.errors)[::-1],
                 "root": str(S.ROOT), "topics": topics,
-                "settings": settings(),
+                "settings": settings(), "codex": self.codex,
                 "queue": queue, "hints": S._cached_json(S.HINTS, []),
                 "undo": (S._cached_json(UNDO, []) or [{}])[-1].get("label"),
             }
@@ -92,7 +93,7 @@ class Worker:
     def eta(self, fast_done, strong_need, strong_done):
         left_fast = len(self.by) - fast_done + len(S._cached_json(S.QUEUE, []))
         minutes = left_fast * (self.speed("fast") or 4.0)
-        if settings()["strong"]:
+        if settings()["strong"] or settings()["cloud"]:
             share = strong_need / fast_done if fast_done else 0.3  # какая доля уйдёт на перепроверку
             minutes += (strong_need - strong_done + left_fast * share) * (self.speed("strong") or 40.0)
         return round(minutes / 60, 1)
@@ -107,6 +108,7 @@ class Worker:
             return None
 
     def check_models(self):
+        self.codex = S.codex_ready()
         try:
             S.ensure_ollama()
         except S.OllamaMissing:
@@ -274,8 +276,10 @@ class Worker:
             self.msg = f"{label or STAGE_NAMES[stage]}: {len(todo)} шт."
         self.stats[stage] = {"times": deque(maxlen=20), "workers": workers}
         it, it_lock = iter(todo), threading.Lock()
+        fails = 0  # неудач облака подряд
 
         def loop():
+            nonlocal fails
             while not self.stop.is_set():
                 while self.pause.is_set() and not self.stop.is_set():
                     time.sleep(0.3)
@@ -294,6 +298,7 @@ class Worker:
                         similar = None
                         self.errors.append(f"поиск похожих: {e}")
                     out = S.ask(model, p, topics, sha=sha, similar=similar)
+                    fails = 0
                     S.append_result({"sha": sha, "src": p.relative_to(S.SRC).as_posix(), stage: out})
                     with self.lock:
                         r = self.res.setdefault(sha, {"sha": sha, "src": p.relative_to(S.SRC).as_posix()})
@@ -312,6 +317,10 @@ class Worker:
                 except Exception as e:  # битый файл или сбой модели: записываем и идём дальше
                     self.errors.append(f"{p.name}: {e}")
                     self.failed(sha)
+                    fails += 1
+                    if model == S.CLOUD and fails >= 3:  # лимит подписки или нет входа: дальше слать незачем
+                        self.errors.append("Облако не отвечает, остальное осталось как разложил компьютер")
+                        return
                 finally:
                     self.current.pop(sha, None)
 
@@ -338,7 +347,7 @@ class Worker:
             self.pull(S.FAST)
             self.fetch_similar()
             strong = threading.Thread(target=self.pull, args=(S.STRONG,), daemon=True)
-            if settings()["strong"]:  # выключена — 6 ГБ не качаем
+            if settings()["strong"] and not settings()["cloud"]:  # выключена — 6 ГБ не качаем
                 strong.start()  # сильная модель докачивается, пока работает быстрая
             topics = S.topics()
             self.by = dict(S.index_sources())
@@ -352,17 +361,19 @@ class Worker:
                 if self.stop.is_set():
                     return
                 self.place(force=True)
-                if not settings()["strong"]:
+                cloud = settings()["cloud"]
+                if not settings()["strong"] and not cloud:
                     if self.queue_left():
                         continue
                     self.phase, self.msg = "done", "Готово (без перепроверки сильной моделью)."
                     return
-                if self.models.get(S.STRONG, {}).get("status") != "готова":
+                if not cloud and self.models.get(S.STRONG, {}).get("status") != "готова":
                     self.phase, self.msg = "models", "Жду, пока докачается сильная модель"
                     strong.join() if strong.is_alive() else self.pull(S.STRONG)  # включили уже во время разбора
                 topics = S.topics()
-                todo = [(s, self.by[s]) for s, r in list(self.res.items()) if s in self.by and S.needs_strong(r, topics)]
-                self.run_pass(todo, S.STRONG, "strong", topics, 1)
+                todo = [(s, self.by[s]) for s, r in list(self.res.items()) if s in self.by and S.needs_strong(r, topics, cloud)]
+                self.run_pass(todo, S.CLOUD if cloud else S.STRONG, "strong", topics, 1,
+                              label="перепроверка в облаке" if cloud else None)
                 if self.stop.is_set():
                     return
                 if not self.queue_left():  # пока шла сильная модель, могли попросить переразобрать
@@ -712,7 +723,7 @@ DETAIL = {"fast": 736 * 1472, "normal": S.SHOT_PIXELS, "fine": 1080 * 2160}
 
 
 def settings():
-    return {"strong": True, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
+    return {"strong": True, "cloud": False, "detail": "normal", "sure": S.LEARN_SURE, **S._cached_json(SETTINGS, {})}
 
 
 def apply_settings():
@@ -927,9 +938,13 @@ class H(BaseHTTPRequestHandler):
             t = [x.strip() for x in body["topics"] if x.strip()]
             S.save_json(S.TOPICS, t)
         elif p == "/api/settings":
-            new = {k: body[k] for k in ("strong", "detail", "sure") if k in body}
+            new = {k: body[k] for k in ("strong", "cloud", "detail", "sure") if k in body}
             if new.get("detail", "normal") not in DETAIL or not 0.3 <= float(new.get("sure", 0.5)) <= 0.95:
                 return self.send({"ok": False, "error": "нет такой настройки"}, code=400)
+            if new.get("cloud"):
+                W.codex = S.codex_ready()
+                if new["cloud"] is not True or W.codex != "готов":
+                    return self.send({"ok": False, "error": "Codex " + W.codex}, code=400)
             S.save_json(SETTINGS, dict(S.load_json(SETTINGS, {}), **new))
             apply_settings()
             if "sure" in new and not W.thread_alive():  # порог классификатора меняет папки: разложить заново
